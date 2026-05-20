@@ -1,0 +1,23 @@
+{
+  "name": "@padosan/client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./api": "./src/api.ts",
+    "./stores/useAuthStore": "./src/stores/useAuthStore.ts",
+    "./stores/useFeedStore": "./src/stores/useFeedStore.ts",
+    "./stores/useNeighborhoodStore": "./src/stores/useNeighborhoodStore.ts"
+  },
+  "sideEffects": false,
+  "peerDependencies": {
+    "axios": "^1.7.0",
+    "zustand": "^5.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}

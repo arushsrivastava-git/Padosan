@@ -1,0 +1,33 @@
+{
+  "name": "padosan",
+  "version": "1.0.0",
+  "private": true,
+  "description": "",
+  "main": "index.js",
+  "packageManager": "pnpm@11.0.8",
+  "scripts": {
+    "dev": "turbo dev",
+    "build": "turbo build",
+    "test": "turbo test",
+    "typecheck": "turbo typecheck",
+    "dev:api": "pnpm --filter @padosan/api dev",
+    "dev:web": "pnpm --filter @padosan/web dev",
+    "test:api": "pnpm --filter @padosan/api test",
+    "test:web": "pnpm --filter @padosan/web test"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "11.0.8",
+      "onFail": "download"
+    }
+  },
+  "type": "module",
+  "devDependencies": {
+    "turbo": "^2.9.10",
+    "typescript": "^6.0.3"
+  }
+}

@@ -1,0 +1,401 @@
+// Muhalla database schema
+// Provider: PostgreSQL
+// Spatial requirement: enable PostGIS before applying migrations:
+//   CREATE EXTENSION IF NOT EXISTS postgis;
+//
+// Coordinate convention:
+// - PostGIS / GeoJSON geometry coordinates are [longitude, latitude].
+// - Scalar latitude/longitude fields are stored separately where the app needs
+//   cheap display values or coarse bounding-box filters without decoding GeoJSON.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Prisma 7 keeps DATABASE_URL in prisma.config.ts.
+  // If this project is pinned to Prisma 6, add:
+  //   url = env("DATABASE_URL")
+}
+
+enum UserRole {
+  USER
+  MODERATOR
+  ADMIN
+}
+
+enum PostType {
+  GENERAL
+  ALERT
+  RECOMMENDATION
+  MARKETPLACE
+  EVENT
+  POLL
+}
+
+enum PostStatus {
+  ACTIVE
+  HIDDEN
+  DELETED
+}
+
+enum VerificationChannel {
+  SMS
+  WHATSAPP
+}
+
+enum VerificationPurpose {
+  SIGNUP
+  LOGIN
+  PHONE_CHANGE
+}
+
+enum NeighborhoodVerificationMethod {
+  PINCODE
+  LOCATION
+  INVITE_CODE
+}
+
+enum NeighborhoodJoinStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+model User {
+  id String @id @default(cuid())
+
+  // Indian auth flows are usually phone-first. Keep phone globally unique so
+  // the same number cannot create duplicate accounts across neighborhoods.
+  phone           String    @unique @db.VarChar(20)
+  phoneVerifiedAt DateTime? @map("phone_verified_at")
+
+  name        String? @db.VarChar(120)
+  displayName String? @map("display_name") @db.VarChar(80)
+  avatarUrl   String? @map("avatar_url") @db.Text
+  bio         String? @db.VarChar(280)
+
+  // Optional home coordinates support neighborhood suggestion and future
+  // address verification. They should not be shown publicly.
+  homeLat Decimal? @map("home_lat") @db.Decimal(9, 6)
+  homeLng Decimal? @map("home_lng") @db.Decimal(9, 6)
+
+  // A user belongs to at most one active neighborhood in this initial model.
+  // onDelete: SetNull avoids deleting users if a neighborhood is merged,
+  // renamed, or removed during moderation/admin cleanup.
+  neighborhoodId                 String?                         @map("neighborhood_id")
+  neighborhoodVerifiedAt         DateTime?                       @map("neighborhood_verified_at")
+  neighborhoodVerificationMethod NeighborhoodVerificationMethod? @map("neighborhood_verification_method")
+  neighborhood                   Neighborhood?                   @relation(fields: [neighborhoodId], references: [id], onDelete: SetNull)
+
+  role     UserRole @default(USER)
+  isActive Boolean  @default(true) @map("is_active")
+
+  posts                    Post[]
+  comments                 Comment[]
+  postReports              PostReport[]
+  pollVotes                PollVote[]
+  verifications            Verification[]
+  authSessions             AuthSession[]
+  neighborhoodJoinRequests NeighborhoodJoinRequest[]
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  // Feed/member screens commonly load users by neighborhood and newest joiners.
+  @@index([neighborhoodId, createdAt(sort: Desc)], map: "users_neighborhood_created_at_idx")
+  // Useful for admin moderation lists and background jobs that skip inactive users.
+  @@index([isActive], map: "users_is_active_idx")
+  @@map("users")
+}
+
+model AuthSession {
+  id String @id @default(cuid())
+
+  userId String @map("user_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Hash the complete refresh token with the server refresh secret. This keeps
+  // refresh tokens revocable without storing bearer credentials in the database.
+  refreshTokenHash String @unique @map("refresh_token_hash") @db.Text
+
+  deviceIdHash String? @map("device_id_hash") @db.Text
+  ipAddress    String? @map("ip_address") @db.Inet
+  userAgent    String? @map("user_agent") @db.Text
+
+  lastUsedAt   DateTime  @default(now()) @map("last_used_at")
+  expiresAt    DateTime  @map("expires_at")
+  revokedAt    DateTime? @map("revoked_at")
+  revokeReason String?   @map("revoke_reason") @db.VarChar(120)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([userId, revokedAt, expiresAt], map: "auth_sessions_user_revoked_expires_idx")
+  @@index([expiresAt], map: "auth_sessions_expires_at_idx")
+  @@map("auth_sessions")
+}
+
+model Neighborhood {
+  id String @id @default(cuid())
+
+  name     String  @db.VarChar(120)
+  slug     String  @unique @db.VarChar(160)
+  city     String  @db.VarChar(120)
+  district String? @db.VarChar(120)
+  state    String  @db.VarChar(120)
+  country  String  @default("IN") @db.Char(2)
+  pincode  String? @db.VarChar(10)
+
+  // Human-friendly centroid for maps, onboarding suggestions, and approximate
+  // sorting. Keep it in sync with centerPoint through service code or a DB trigger.
+  centerLat Decimal? @map("center_lat") @db.Decimal(9, 6)
+  centerLng Decimal? @map("center_lng") @db.Decimal(9, 6)
+
+  // Exact GeoJSON boundary used by the app and Prisma Client.
+  // Store MultiPolygon-shaped GeoJSON with [longitude, latitude] coordinates.
+  boundaryGeojson Json @map("boundary_geojson")
+
+  // Optional PostGIS center and boundary columns for exact spatial queries.
+  // Prisma Client cannot read/write Unsupported fields, so the
+  // spatial_neighborhood_hardening migration keeps them synchronized from
+  // centerLat/centerLng and boundaryGeojson.
+  centerPoint Unsupported("geometry(Point,4326)")? @map("center_point")
+
+  // Exact neighborhood boundary. MultiPolygon handles split neighborhoods,
+  // enclaves, cantonment edges, lakes, railway corridors, and other real Indian
+  // urban boundary shapes better than a single Polygon.
+  boundary Unsupported("geometry(MultiPolygon,4326)")?
+
+  users        User[]
+  posts        Post[]
+  invites      NeighborhoodInvite[]
+  joinRequests NeighborhoodJoinRequest[]
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  // Used for city/state browse pages and admin lookup.
+  @@index([state, city], map: "neighborhoods_state_city_idx")
+  // Cheap coarse bounding-box filtering before exact PostGIS containment checks.
+  @@index([centerLat, centerLng], map: "neighborhoods_center_lat_lng_idx")
+  // The spatial_neighborhood_hardening migration adds GIST indexes for
+  // boundary and centerPoint. Prisma schema cannot model those index types.
+  @@map("neighborhoods")
+}
+
+model NeighborhoodInvite {
+  id String @id @default(cuid())
+
+  neighborhoodId String       @map("neighborhood_id")
+  neighborhood   Neighborhood @relation(fields: [neighborhoodId], references: [id], onDelete: Cascade)
+
+  codeHash String  @unique @map("code_hash") @db.Text
+  label    String? @db.VarChar(120)
+
+  maxUses Int @default(1) @map("max_uses")
+  uses    Int @default(0)
+
+  expiresAt DateTime? @map("expires_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  @@index([neighborhoodId, expiresAt], map: "neighborhood_invites_neighborhood_expires_at_idx")
+  @@map("neighborhood_invites")
+}
+
+model NeighborhoodJoinRequest {
+  id String @id @default(cuid())
+
+  userId String @map("user_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  neighborhoodId String       @map("neighborhood_id")
+  neighborhood   Neighborhood @relation(fields: [neighborhoodId], references: [id], onDelete: Cascade)
+
+  method NeighborhoodVerificationMethod
+  status NeighborhoodJoinStatus         @default(PENDING)
+
+  evidence        Json?
+  verifiedAt      DateTime? @map("verified_at")
+  rejectedAt      DateTime? @map("rejected_at")
+  rejectionReason String?   @map("rejection_reason") @db.VarChar(240)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([userId, createdAt(sort: Desc)], map: "neighborhood_join_requests_user_created_at_idx")
+  @@index([neighborhoodId, status, createdAt(sort: Desc)], map: "neighborhood_join_requests_neighborhood_status_created_at_idx")
+  @@map("neighborhood_join_requests")
+}
+
+model Post {
+  id String @id @default(cuid())
+
+  title     String?    @db.VarChar(140)
+  body      String     @db.Text
+  type      PostType   @default(GENERAL)
+  status    PostStatus @default(ACTIVE)
+  imageUrls   String[]   @default([]) @map("image_urls")
+  isAnonymous Boolean    @default(false) @map("is_anonymous")
+
+  // Post ownership. Cascade keeps the early product simple: removing a user
+  // removes their posts. If legal/archive requirements change, switch to
+  // soft-delete plus anonymization instead.
+  authorId String @map("author_id")
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  // Posts are always scoped to one neighborhood, which is the core privacy and
+  // relevance boundary for the product.
+  neighborhoodId String       @map("neighborhood_id")
+  neighborhood   Neighborhood @relation(fields: [neighborhoodId], references: [id], onDelete: Cascade)
+
+  comments    Comment[]
+  reports     PostReport[]
+  pollOptions PollOption[]
+  pollVotes   PollVote[]
+
+  pinnedUntil DateTime? @map("pinned_until")
+  expiresAt   DateTime? @map("expires_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  // Primary neighborhood feed query: active posts in a neighborhood, newest
+  // first, with id as a deterministic keyset-pagination tie-breaker.
+  @@index([neighborhoodId, status, createdAt(sort: Desc), id(sort: Desc)], map: "posts_neighborhood_status_feed_idx")
+  // Profile screens and abuse review need fast author timelines.
+  @@index([authorId, createdAt(sort: Desc)], map: "posts_author_created_at_idx")
+  // Category tabs inside a neighborhood should not scan the full feed.
+  @@index([neighborhoodId, status, type, createdAt(sort: Desc), id(sort: Desc)], map: "posts_neighborhood_status_type_feed_idx")
+  // Background expiry job can scan soonest-expiring content efficiently.
+  @@index([expiresAt], map: "posts_expires_at_idx")
+  @@map("posts")
+}
+
+model Comment {
+  id String @id @default(cuid())
+
+  body String @db.Text
+
+  // Comments belong to one post. Cascading delete matches expected thread
+  // behavior: deleting a post removes its comment tree.
+  postId String @map("post_id")
+  post   Post   @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  // Comment ownership. Cascade is acceptable for v1; for mature moderation,
+  // prefer soft-delete/anonymization so conversations remain readable.
+  authorId String @map("author_id")
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  // Optional self-relation for one-level or nested replies.
+  parentId String?   @map("parent_id")
+  parent   Comment?  @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies  Comment[] @relation("CommentReplies")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  // Thread rendering loads comments for a post in chronological order.
+  @@index([postId, createdAt], map: "comments_post_created_at_idx")
+  // User activity pages and moderation tools query by author.
+  @@index([authorId, createdAt(sort: Desc)], map: "comments_author_created_at_idx")
+  // Reply expansion should be local to the parent comment.
+  @@index([parentId, createdAt], map: "comments_parent_created_at_idx")
+  @@map("comments")
+}
+
+model PostReport {
+  id String @id @default(cuid())
+
+  postId String @map("post_id")
+  post   Post   @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  reporterId String @map("reporter_id")
+  reporter   User   @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+
+  reason  String  @db.VarChar(40)
+  details String? @db.VarChar(500)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([postId, reporterId], map: "post_reports_post_reporter_key")
+  @@index([postId, createdAt(sort: Desc)], map: "post_reports_post_created_at_idx")
+  @@index([reporterId, createdAt(sort: Desc)], map: "post_reports_reporter_created_at_idx")
+  @@map("post_reports")
+}
+
+model PollOption {
+  id     String @id @default(cuid())
+  postId String @map("post_id")
+  post   Post   @relation(fields: [postId], references: [id], onDelete: Cascade)
+  text   String @db.VarChar(200)
+  order  Int
+
+  votes PollVote[]
+
+  @@index([postId, order], map: "poll_options_post_order_idx")
+  @@map("poll_options")
+}
+
+model PollVote {
+  id           String     @id @default(cuid())
+  pollOptionId String     @map("poll_option_id")
+  pollOption   PollOption @relation(fields: [pollOptionId], references: [id], onDelete: Cascade)
+  postId       String     @map("post_id")
+  post         Post       @relation(fields: [postId], references: [id], onDelete: Cascade)
+  userId       String     @map("user_id")
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt    DateTime   @default(now()) @map("created_at")
+
+  @@unique([postId, userId], map: "poll_votes_post_user_key")
+  @@map("poll_votes")
+}
+
+model Verification {
+  id String @id @default(cuid())
+
+  // Phone is stored here even before a User exists, which supports signup OTPs.
+  phone String @db.VarChar(20)
+
+  // Optional because signup verification happens before account creation.
+  userId String? @map("user_id")
+  user   User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  channel VerificationChannel @default(SMS)
+  purpose VerificationPurpose @default(LOGIN)
+
+  // Never store raw OTPs. Store a salted hash and compare hashes server-side.
+  otpHash String @map("otp_hash") @db.Text
+
+  attempts    Int @default(0)
+  maxAttempts Int @default(5) @map("max_attempts")
+
+  expiresAt  DateTime  @map("expires_at")
+  verifiedAt DateTime? @map("verified_at")
+  consumedAt DateTime? @map("consumed_at")
+
+  ipAddress String? @map("ip_address") @db.Inet
+  userAgent String? @map("user_agent") @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Auth flow asks for the latest verification for a phone + purpose.
+  @@index([phone, purpose, createdAt(sort: Desc)], map: "verifications_phone_purpose_created_at_idx")
+  // User support and security review pages query verifications per user.
+  @@index([userId, createdAt(sort: Desc)], map: "verifications_user_created_at_idx")
+  // Cleanup job can delete or archive expired OTP rows efficiently.
+  @@index([expiresAt], map: "verifications_expires_at_idx")
+  // If you want only one active OTP per phone/purpose, add a partial unique
+  // index in SQL migration because Prisma schema does not model partial indexes:
+  //   CREATE UNIQUE INDEX verifications_one_active_otp_idx
+  //   ON verifications (phone, purpose)
+  //   WHERE consumed_at IS NULL AND verified_at IS NULL;
+  @@map("verifications")
+}
